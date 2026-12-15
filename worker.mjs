@@ -253,10 +253,18 @@ async function readPublished(api,key,filtered=true){
    url.searchParams.set('offset',String(items.length));
    if(filtered)url.searchParams.set('orders','createdAt');
    if(filtered&&api==='pages')url.searchParams.set('filters','revisedAt[greater_than]'+cutoff);
-   const res=await fetch(url.href,{headers:{'X-MICROCMS-API-KEY':key},redirect:'error',signal:AbortSignal.timeout(4200)});
+   const ctrl=new AbortController();
+   const timer=setTimeout(()=>ctrl.abort(),5500);
+   let res;
+   try{
+     res=await fetch(url.href,{method:'GET',headers:{'X-MICROCMS-API-KEY':key},redirect:'manual',signal:ctrl.signal});
+   }catch(e){
+     const code=ctrl.signal.aborted?'timeout':/header/i.test(e.message)?'header':/redirect/i.test(e.message)?'redirect':/limit/i.test(e.message)?'limit':/fetch|network/i.test(e.message)?'network':'transport';
+     throw Error(code);
+   }finally{clearTimeout(timer);}
    if(res.status===400&&filtered)return readPublished(api,key,false);
    if(!res.ok)throw Error('http'+res.status);
-   const page=await res.json();
+   const page=await res.json().catch(()=>{throw Error('json')});
    if(page.id&&api==='store'&&!page.contents){page.contents=[{...page}];page.totalCount=1;}
    if(!Array.isArray(page.contents)||!Number.isInteger(page.totalCount)||page.totalCount<0||page.totalCount>2000||
       (total!==undefined&&total!==page.totalCount)||(!page.contents.length&&items.length<page.totalCount))throw Error('invalid page');
@@ -283,7 +291,7 @@ export class PublishedContent {
    if(!this.env.MICROCMS_API_KEY)throw Error('binding');
    const results=await Promise.all(endpoints.map(async api=>{
      try{return await readPublished(api,this.env.MICROCMS_API_KEY);}
-     catch(e){return {failure:api+'-'+(/^http[0-9]{3}$/.test(e.message)?e.message:e.message==='invalid page'?'format':e.message==='incomplete result'?'partial':'network')};}
+     catch(e){return {failure:api+'-'+(/^http[0-9]{3}$/.test(e.message)?e.message:e.message==='invalid page'?'format':e.message==='incomplete result'?'partial':/^(timeout|header|redirect|limit|network|transport|json)$/.test(e.message)?e.message:'request')};}
    }));
    const issues=results.filter(r=>r.failure).map(r=>r.failure);
    if(issues.length)throw Error(issues.join('.'));
@@ -301,7 +309,7 @@ export class PublishedContent {
      if(!this.pending)this.pending=this.update().finally(()=>{this.pending=null;});
      return Response.json(await this.pending);
    }catch(e){
-     this.reason=/^(?:binding|backoff|(?:(?:news|menu|store|recruit|pages)-(?:http[0-9]{3}|format|partial|network)\.?)+)$/.test(e.message)?e.message:'storage';
+     this.reason=/^(?:binding|backoff|(?:(?:news|menu|store|recruit|pages)-(?:http[0-9]{3}|format|partial|timeout|header|redirect|limit|network|transport|json|request)\.?)+)$/.test(e.message)?e.message:'storage';
      this.retry=Date.now()+30000;
      const cached=this.state||await this.ctx.storage.get('snapshot');
      return cached&&Date.now()-cached.time<86400000?Response.json({...cached,stale:true}):new Response(null,{status:503,headers:{'x-cms-state':this.reason}});
