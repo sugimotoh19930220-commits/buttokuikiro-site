@@ -1,8 +1,46 @@
 {
   "name": "raspy-tooth-5305",
   "compatibility_date": "2026-09-05",
+  "main": "worker.mjs",
   "assets": {
     "directory": "./public",
-    "not_found_handling": "404-page"
-  }
+    "binding": "ASSETS",
+    "not_found_handling": "404-page",
+    "run_worker_first": [
+      "/",
+      "/index.html",
+      "/sitemap.xml",
+      "/recruit/",
+      "/recruit/index.html",
+      "/news/*",
+      "/en/",
+      "/en/index.html",
+      "/en/news/*",
+      "/ko/",
+      "/ko/index.html",
+      "/ko/news/*",
+      "/zh-hans/",
+      "/zh-hans/index.html",
+      "/zh-hans/news/*",
+      "/zh-hant/",
+      "/zh-hant/index.html",
+      "/zh-hant/news/*"
+    ]
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "PUBLISHED",
+        "class_name": "PublishedContent"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "cms-v1",
+      "new_sqlite_classes": [
+        "PublishedContent"
+      ]
+    }
+  ]
 }
