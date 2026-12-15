@@ -245,23 +245,25 @@ export function render(source,path,data,now=new Date(),newPage=false){
 // request headers, draft keys or credentials are forwarded to the CMS.
 const endpoints=['menu','news','store','recruit','pages'];
 const cutoff='2026-12-15T00:00:00.000Z';
-async function readPublished(api,key){
+async function readPublished(api,key,filtered=true){
  let items=[],total;
  do{
    const url=new URL('https://'+SERVICE+'.microcms.io/api/v1/'+api);
    url.searchParams.set('limit','100');
    url.searchParams.set('offset',String(items.length));
-   url.searchParams.set('orders','createdAt');
-   if(api==='pages')url.searchParams.set('filters','revisedAt[greater_than]'+cutoff);
-   const res=await fetch(url,{headers:{'X-MICROCMS-API-KEY':key},redirect:'error',signal:AbortSignal.timeout(4200)});
-   if(!res.ok)throw Error('content unavailable');
+   if(filtered)url.searchParams.set('orders','createdAt');
+   if(filtered&&api==='pages')url.searchParams.set('filters','revisedAt[greater_than]'+cutoff);
+   const res=await fetch(url.href,{headers:{'X-MICROCMS-API-KEY':key},redirect:'error',signal:AbortSignal.timeout(4200)});
+   if(res.status===400&&filtered)return readPublished(api,key,false);
+   if(!res.ok)throw Error('http'+res.status);
    const page=await res.json();
+   if(page.id&&api==='store'&&!page.contents){page.contents=[{...page}];page.totalCount=1;}
    if(!Array.isArray(page.contents)||!Number.isInteger(page.totalCount)||page.totalCount<0||page.totalCount>2000||
       (total!==undefined&&total!==page.totalCount)||(!page.contents.length&&items.length<page.totalCount))throw Error('invalid page');
    total=page.totalCount;items.push(...page.contents);
  }while(items.length<total);
  if(items.length!==total||new Set(items.map(r=>r.id)).size!==total||items.some(r=>!r.id||!r.publishedAt))throw Error('incomplete result');
- return items.filter(r=>(r.revisedAt||r.publishedAt)>=cutoff||api==='menu'&&!r.id.startsWith('ja-jiro-extra-')).map(({notes,...publicFields})=>publicFields);
+ return {total,items:items.filter(r=>(r.revisedAt||r.publishedAt)>=cutoff||api==='menu'&&!r.id.startsWith('ja-jiro-extra-')).map(({notes,...publicFields})=>publicFields)};
 }
 export function buildState(data,old){
  const handled=new Set([...(old?.retired||[]),...(old?.menu||[]).map(r=>r.id)]);
@@ -278,7 +280,14 @@ export class PublishedContent {
    const now=Date.now();
    const previous=this.state||await this.ctx.storage.get('snapshot');
    if(previous&&now-previous.time<60000)return this.state=previous;
-   const pairs=await Promise.all(endpoints.map(async api=>[api,await readPublished(api,this.env.MICROCMS_API_KEY)]));
+   if(!this.env.MICROCMS_API_KEY)throw Error('binding');
+   const results=await Promise.all(endpoints.map(async api=>{
+     try{return await readPublished(api,this.env.MICROCMS_API_KEY);}
+     catch(e){return {failure:api+'-'+(/^http[0-9]{3}$/.test(e.message)?e.message:e.message==='invalid page'?'format':e.message==='incomplete result'?'partial':'network')};}
+   }));
+   const issues=results.filter(r=>r.failure).map(r=>r.failure);
+   if(issues.length)throw Error(issues.join('.'));
+   const pairs=endpoints.map((k,i)=>[k,results[i].items]);
    const data=buildState(Object.fromEntries(pairs),previous?.data);
    const fresh={time:now,data};
    if(JSON.stringify(previous?.data)!==JSON.stringify(data)||now-((await this.ctx.storage.get('snapshot'))?.time||0)>900000)
@@ -288,13 +297,14 @@ export class PublishedContent {
  }
  async fetch(){
    try{
-     if(Date.now()<this.retry)throw Error('backoff');
+     if(Date.now()<this.retry)throw Error(this.reason||'backoff');
      if(!this.pending)this.pending=this.update().finally(()=>{this.pending=null;});
      return Response.json(await this.pending);
-   }catch{
+   }catch(e){
+     this.reason=/^(?:binding|backoff|(?:(?:news|menu|store|recruit|pages)-(?:http[0-9]{3}|format|partial|network)\.?)+)$/.test(e.message)?e.message:'storage';
      this.retry=Date.now()+30000;
      const cached=this.state||await this.ctx.storage.get('snapshot');
-     return cached&&Date.now()-cached.time<86400000?Response.json({...cached,stale:true}):new Response(null,{status:503});
+     return cached&&Date.now()-cached.time<86400000?Response.json({...cached,stale:true}):new Response(null,{status:503,headers:{'x-cms-state':this.reason}});
    }
  }
 }
@@ -314,11 +324,13 @@ export default {
    const match=path.match(/^\/(en\/|ko\/|zh-hans\/|zh-hant\/)?news\/(?:([a-z0-9-]+)\/)?$/);
    if(!['GET','HEAD'].includes(request.method)||(!Object.hasOwn(manifest,path)&&!match&&path!=='/sitemap.xml')||!env.MICROCMS_API_KEY)
      return env.ASSETS.fetch(request);
-   const raw=async()=>env.ASSETS.fetch(new Request(new URL(url.pathname,url.origin)));
+   let phase='connect';
+   const raw=async()=>env.ASSETS.fetch(new Request(new URL(url.pathname,url.origin).href));
    try{
      const [original,result]=await Promise.all([raw(),env.PUBLISHED.get(env.PUBLISHED.idFromName('website')).fetch('https://published.internal/')]);
-     if(original.redirected||original.status>=300&&original.status<400)return original;
-     if(!result.ok)throw Error('CMS offline');
+     if(original.status>=300&&original.status<400)return original;
+     if(!result.ok){phase=result.headers.get('x-cms-state')||'offline';throw Error('CMS offline');}
+     phase='decode';
      const {data,time,stale}=await result.json();
      let base=original;
      if(match?.[2]){
@@ -327,11 +339,17 @@ export default {
          base=await env.ASSETS.fetch(new Request(new URL('/'+(match[1]||'')+'news/'+initialSlug+'/',url.origin)));
      }
      if(!base.ok)return original;
+     phase='template';
      const html=render(await base.text(),path,data,new Date(),!original.ok);
      const response=pageResponse(base,html,stale?'cached':'live',time);
      return request.method==='HEAD'?new Response(null,{headers:response.headers}):response;
    }catch{
      const base=await env.ASSETS.fetch(request);
+     if(base.ok&&request.method==='GET'&&base.headers.get('content-type')?.includes('text/html')){
+       const out=pageResponse(base,await base.text(),'fallback-'+phase);
+       out.headers.set('x-buttoku-cms','fallback');
+       return out;
+     }
      const headers=new Headers(base.headers);headers.set('x-buttoku-cms','fallback');
      return new Response(base.body,{status:base.status,headers});
    }
